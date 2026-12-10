@@ -49,10 +49,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "commkit-can"
+name = "commkit-diag"
 version = "0.1.0"
 dependencies = [
  "commkit",
+]
+
+[[package]]
+name = "commkit-diag-iso-14229-1"
+version = "0.1.0"
+dependencies = [
+ "commkit",
+ "commkit-diag",
 ]
 
 [[package]]
@@ -61,24 +69,32 @@ version = "0.1.0"
 dependencies = [
  "bxcan",
  "commkit",
- "commkit-can",
- "commkit-uart",
+ "commkit-link-can",
+ "commkit-link-uart",
  "embedded-hal-nb",
  "nb 1.1.0",
 ]
 
 [[package]]
-name = "commkit-iso-14229-1"
+name = "commkit-link-can"
 version = "0.1.0"
 dependencies = [
  "commkit",
 ]
 
 [[package]]
-name = "commkit-uart"
+name = "commkit-link-uart"
 version = "0.1.0"
 dependencies = [
  "commkit",
+]
+
+[[package]]
+name = "commkit-tp-cobs"
+version = "0.1.0"
+dependencies = [
+ "commkit",
+ "commkit-link-uart",
 ]
 
 [[package]]
@@ -482,6 +498,7 @@ name = "vgbl"
 version = "0.1.0"
 dependencies = [
  "commkit",
+ "commkit-diag-iso-14229-1",
  "nb 1.1.0",
 ]
 
@@ -490,11 +507,13 @@ name = "vgbl-stm32f4-bootloader"
 version = "0.1.0"
 dependencies = [
  "commkit",
+ "commkit-diag",
  "commkit-hal-stm32f4xx",
- "commkit-iso-14229-1",
- "commkit-uart",
+ "commkit-link-uart",
+ "commkit-tp-cobs",
  "cortex-m",
  "cortex-m-rt",
+ "embedded-hal-nb",
  "fugit 0.3.9",
  "nb 1.1.0",
  "panic-halt",

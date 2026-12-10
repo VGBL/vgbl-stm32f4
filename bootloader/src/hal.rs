@@ -7,6 +7,7 @@
 
 mod clock;
 mod flash;
+mod launch;
 mod watchdog;
 
 pub use clock::Stm32f4Clock;

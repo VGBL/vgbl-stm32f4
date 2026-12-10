@@ -13,9 +13,11 @@ static = []
 
 [dependencies]
 commkit = { path = "../../commkit", version = "0.1.0" }
-commkit-uart = { path = "../../commkit-uart", version = "0.1.0" }
+commkit-link-uart = { path = "../../commkit-link-uart", version = "0.1.0" }
 commkit-hal-stm32f4xx = { path = "../../commkit-hal-stm32f4xx", version = "0.1.0" }
-commkit-iso-14229-1 = { path = "../../commkit-iso-14229-1", version = "0.1.0" }
+commkit-diag = { path = "../../commkit-diag", version = "0.1.0" }
+commkit-tp-cobs = { path = "../../commkit-tp-cobs", version = "0.1.0" }
+embedded-hal-nb = "1.0"
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"
 fugit = "0.3"
