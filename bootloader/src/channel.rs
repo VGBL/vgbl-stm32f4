@@ -33,7 +33,8 @@ impl<S: SerialPort, TX: MessageBuffer, RX: MessageBuffer, const P: usize>
             draining: false,
         })
     }
-    fn tx_idle(&self) -> bool {
+    /// True after queued output has drained, regardless of unread incoming requests.
+    pub fn tx_idle(&self) -> bool {
         self.in_flight.is_none()
             && !self.draining
             && !matches!(self.transport.tx_status(), TxStatus::Pending)

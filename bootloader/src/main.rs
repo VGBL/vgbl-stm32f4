@@ -4,21 +4,19 @@
 mod board;
 mod hal;
 mod hooks;
-mod serial;
 
 use cortex_m_rt::entry;
 use panic_halt as _;
-use stm32f4xx_hal::rcc::Config;
-use stm32f4xx_hal::{pac, prelude::*};
+use stm32f4xx_hal::pac;
 use vgbl::Bootloader;
 use vgbl::hal::NoWatchdog;
 
 use commkit_tp_cobs::CobsMessage;
 use hal::{Stm32f4, Stm32f4Clock, Stm32f4Flash};
 use hooks::Stm32f4Hooks;
-use serial::BoardSerial;
 use vgbl::diagnostics::{REQUEST_CAPACITY, RESPONSE_CAPACITY};
 use vgbl_stm32f4_bootloader::channel::UartChannel;
+use vgbl_stm32f4_bootloader::{boot_request::BootRequest, serial::BoardSerial};
 
 #[entry]
 fn main() -> ! {
@@ -26,7 +24,10 @@ fn main() -> ! {
     let dp = pac::Peripherals::take().unwrap();
     let cp = cortex_m::Peripherals::take().unwrap();
 
-    let rcc = dp.RCC.freeze(Config::hsi());
+    let mut rcc = dp.RCC;
+    let mut boot_request = BootRequest::new(dp.PWR, dp.RTC, &mut rcc);
+    let diagnostics_requested = boot_request.take();
+    let rcc = vgbl_stm32f4_bootloader::clock::configure(rcc);
 
     let clock = Stm32f4Clock::new(cp.DCB, cp.DWT, rcc.clocks.sysclk().raw());
     let flash = Stm32f4Flash::new(dp.FLASH);
@@ -51,7 +52,11 @@ fn main() -> ! {
             &mut channel,
             &board::POLICY,
             Some(board::application()),
-            false,
+            diagnostics_requested,
         );
+        if bootloader.reset_requested() && channel.tx_idle() {
+            boot_request.clear();
+            cortex_m::peripheral::SCB::sys_reset();
+        }
     }
 }

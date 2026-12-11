@@ -81,6 +81,37 @@ fn channel() -> (Channel, Rc<RefCell<Wire>>) {
     .unwrap();
     (channel, wire)
 }
+
+#[test]
+fn full_1024_byte_messages_round_trip() {
+    let (mut channel, wire) = channel();
+    let mut payload = [0; 1024];
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte = (index % 256) as u8;
+    }
+    let mut encoded = [0; 1032];
+    let len = commkit_tp_cobs::encode(&payload, &mut encoded).unwrap();
+    inject(&wire, &encoded[..len]);
+    inject(&wire, &[0]);
+    for tick in 0..1100 {
+        channel.poll(at(tick));
+    }
+    let mut received = [0; 1024];
+    assert_eq!(
+        channel.poll_receive(&mut received).unwrap().unwrap().len,
+        1024
+    );
+    assert_eq!(received, payload);
+    wire.borrow_mut().allowance = 1100;
+    wire.borrow_mut().flushed = true;
+    channel.send(&(), &payload).unwrap();
+    for tick in 1100..2200 {
+        channel.poll(at(tick));
+    }
+    assert_eq!(&wire.borrow().tx[..len], &encoded[..len]);
+    assert_eq!(&wire.borrow().tx[len..], &[0]);
+    assert!(channel.poll_transmit(at(2200)).unwrap().is_some());
+}
 struct TestHal {
     now: u64,
     watchdog: NoWatchdog,
@@ -177,6 +208,50 @@ fn programming_session_runs_through_real_cobs_and_vgbl_uds() {
 }
 
 #[test]
+fn reset_latches_and_waits_for_uart_completion_without_dispatching_more_requests() {
+    let (mut channel, wire) = channel();
+    let mut boot = new_boot();
+    inject(&wire, &[3, 0x11, 1, 0]);
+    for _ in 0..4 {
+        boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
+            .unwrap();
+    }
+    assert!(boot.reset_requested());
+    assert_eq!(
+        boot.state(),
+        BootState::Diagnostics(BootReason::ResetRequested)
+    );
+    assert_eq!(wire.borrow().tx, [3, 0x51, 1, 0]);
+    assert!(!channel.tx_idle());
+    inject(&wire, &[3, 0x10, 2, 0]);
+    wire.borrow_mut().flushed = true;
+    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
+        .unwrap();
+    assert!(channel.tx_idle());
+    assert_eq!(boot.diagnostic_session(), DiagnosticSession::Default);
+}
+
+#[test]
+fn suppressed_reset_needs_no_response_and_invalid_reset_is_rejected() {
+    for (wire_request, expected, reset) in [
+        (&[3, 0x11, 0x81, 0][..], &[][..], true),
+        (&[3, 0x11, 3, 0][..], &[4, 0x7f, 0x11, 0x12, 0][..], false),
+    ] {
+        let (mut channel, wire) = channel();
+        wire.borrow_mut().flushed = true;
+        let mut boot = new_boot();
+        inject(&wire, wire_request);
+        for _ in 0..4 {
+            boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
+                .unwrap();
+        }
+        assert_eq!(boot.reset_requested(), reset);
+        assert_eq!(wire.borrow().tx, expected);
+        assert!(channel.tx_idle());
+    }
+}
+
+#[test]
 fn coalesced_requests_wait_for_previous_response_and_suppression_keeps_next_request() {
     let (mut channel, wire) = channel();
     let mut boot = new_boot();
@@ -244,11 +319,11 @@ fn rx_error_and_oversize_recover_without_replaying_chunks() {
     assert_eq!(channel.poll_receive(&mut request).unwrap().unwrap().len, 2);
     assert_eq!(&request[..2], &[0x10, 2]);
 
-    let mut encoded = [0; 400];
+    let mut encoded = [0; REQUEST_CAPACITY + REQUEST_CAPACITY / 254 + 8];
     let len = commkit_tp_cobs::encode(&[7; REQUEST_CAPACITY + 1], &mut encoded).unwrap();
     inject(&wire, &encoded[..len]);
     inject(&wire, &[0, 2, 0x3e, 1, 0]);
-    for tick in 3..30 {
+    for tick in 3..(encoded.len() as u64 + 20) {
         channel.poll(at(tick));
     }
     assert_eq!(

@@ -5,13 +5,12 @@
     instruction fetches and vector fetches included.
 */
 
-mod clock;
 mod flash;
 mod launch;
 mod watchdog;
 
-pub use clock::Stm32f4Clock;
 pub use flash::Stm32f4Flash;
+pub use vgbl_stm32f4_bootloader::clock::Stm32f4Clock;
 // Opt-in: main.rs uses NoWatchdog by default
 #[allow(unused_imports)]
 pub use watchdog::Stm32f4Watchdog;
@@ -34,7 +33,11 @@ pub struct Stm32f4<W: Watchdog = NoWatchdog> {
 
 impl<W: Watchdog> Stm32f4<W> {
     pub fn new(clock: Stm32f4Clock, flash: Stm32f4Flash, watchdog: W) -> Self {
-        Self { clock, flash, watchdog }
+        Self {
+            clock,
+            flash,
+            watchdog,
+        }
     }
 }
 

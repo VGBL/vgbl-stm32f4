@@ -1,6 +1,6 @@
+use crate::channel::SerialPort;
 use embedded_hal_nb::serial::{ErrorKind, ErrorType, Read, Write};
 use stm32f4xx_hal::pac::{GPIOA, RCC, USART2};
-use vgbl_stm32f4_bootloader::channel::SerialPort;
 
 const BAUD: u32 = 115_200;
 const SR: usize = 0x00;
