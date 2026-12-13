@@ -4,17 +4,23 @@
 use cortex_m_rt::entry;
 use panic_halt as _;
 use stm32f4xx_hal::pac;
+#[cfg(not(feature = "can"))]
+use stm32f4xx_hal::pac::interrupt;
 use vgbl::Bootloader;
 use vgbl::hal::NoWatchdog;
 
-use commkit_link_uart::{StreamPacketLink, UartConfig};
-use commkit_tp_cobs::CobsMessage;
+use commkit::{Bytes, ProfiledLink};
 use vgbl::diagnostics::{BootEngine, DiagnosticBuffers, REQUEST_CAPACITY, RESPONSE_CAPACITY};
 use vgbl_stm32f4_bootloader::board;
-use vgbl_stm32f4_bootloader::channel::UartChannel;
 use vgbl_stm32f4_bootloader::hal::{
-    BootRequest, Stm32f4, Stm32f4Clock, Stm32f4Flash, configure_84mhz, usart2_pa2_pa3_stream,
+    BootRequest, Stm32f4, Stm32f4Clock, Stm32f4Flash, configure_84mhz,
 };
+
+#[cfg(not(feature = "can"))]
+#[interrupt]
+fn USART2() {
+    vgbl_stm32f4_bootloader::hal::usart2_rx_interrupt();
+}
 
 #[entry]
 fn main() -> ! {
@@ -29,17 +35,45 @@ fn main() -> ! {
 
     let clock = Stm32f4Clock::new(cp.DCB, cp.DWT, rcc.clocks.sysclk().raw());
     let flash = Stm32f4Flash::new(dp.FLASH);
-    let stream = usart2_pa2_pa3_stream(
-        dp.USART2,
-        dp.GPIOA,
-        rcc.clocks.pclk1().raw(),
-        UartConfig::new_8n1(115_200),
-    )
-    .unwrap();
-    let serial = StreamPacketLink::<_, 16>::new(stream);
-    let tx = cortex_m::singleton!(: CobsMessage<RESPONSE_CAPACITY> = CobsMessage::empty()).unwrap();
-    let rx = cortex_m::singleton!(: CobsMessage<REQUEST_CAPACITY> = CobsMessage::empty()).unwrap();
-    let mut channel = UartChannel::new(serial, tx, rx, Default::default()).unwrap();
+    let tx = cortex_m::singleton!(: Bytes<RESPONSE_CAPACITY> = Bytes::empty()).unwrap();
+    let rx = cortex_m::singleton!(: Bytes<REQUEST_CAPACITY> = Bytes::empty()).unwrap();
+
+    #[cfg(not(feature = "can"))]
+    let mut channel = {
+        use commkit_link_uart::StreamPacketLink;
+        use vgbl_stm32f4_bootloader::{channel::UartChannel, hal::usart2_pa2_pa3_irq_stream};
+
+        let stream = usart2_pa2_pa3_irq_stream(
+            dp.USART2,
+            dp.GPIOA,
+            rcc.clocks.pclk1().raw(),
+            board::UART_PROFILES[0].config,
+            cortex_m::singleton!(: [u8; 256] = [0; 256]).unwrap(),
+        )
+        .unwrap();
+        let serial = StreamPacketLink::<_, 16>::new(stream);
+        let serial = ProfiledLink::new(serial, board::UART_PROFILES).unwrap();
+        UartChannel::new(serial, tx, rx, Default::default()).unwrap()
+    };
+
+    #[cfg(feature = "can")]
+    let mut channel = {
+        use commkit_hal_stm32f4xx::CanLink;
+        use stm32f4xx_hal::{can::CanExt, gpio::GpioExt};
+        use vgbl_stm32f4_bootloader::channel::CanChannel;
+
+        let mut rcc = rcc;
+        let pins = dp.GPIOB.split(&mut rcc);
+        let can = dp
+            .CAN1
+            .can((pins.pb9, pins.pb8.internal_pull_up(true)), &mut rcc);
+        let mut link = CanLink::new_without_filters(can, rcc.clocks.pclk1().raw());
+        board::configure_can_filters(&mut link).unwrap();
+        link.start(&board::CAN_PROFILES[0].config).unwrap();
+        let link = ProfiledLink::new(link, board::CAN_PROFILES).unwrap();
+        CanChannel::new(link, tx, rx).unwrap()
+    };
+
     // For the IWDG instead: Stm32f4Watchdog::new(dp.IWDG, timeout), where the timeout outlasts the longest flash
     // operation, since that stalls the CPU when running from flash (128K sector: up to 2 s)
     let watchdog = NoWatchdog;

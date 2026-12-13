@@ -125,6 +125,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "commkit-tp-iso-15765-2"
+version = "0.1.0"
+dependencies = [
+ "commkit",
+ "commkit-link-can",
+]
+
+[[package]]
 name = "cortex-m"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -503,6 +511,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b5b520616b1ebd18b3ac2d809b8ae47851b14efc63aea7c85d8a45c1daa6fbb"
 dependencies = [
  "bare-metal 1.0.0",
+ "bxcan",
  "cortex-m",
  "cortex-m-rt",
  "document-features",
@@ -612,11 +621,12 @@ version = "0.1.0"
 dependencies = [
  "commkit",
  "commkit-hal-stm32f4xx",
+ "commkit-link-can",
  "commkit-link-uart",
  "commkit-tp-cobs",
+ "commkit-tp-iso-15765-2",
  "cortex-m",
  "cortex-m-rt",
- "embedded-hal-nb",
  "fugit 0.3.9",
  "nb 1.1.0",
  "panic-halt",

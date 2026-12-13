@@ -10,10 +10,13 @@ authors.workspace = true
 # Link to run from flash instead of RAM. By default copyup copies the bootloader to RAM, so flash erases don't stall
 # execution
 static = []
+can = ["stm32f4xx-hal/can"]
 
 [dependencies]
 commkit = { path = "../../commkit", version = "0.1.0" }
 commkit-hal-stm32f4xx = { path = "../../commkit-hal-stm32f4xx", version = "0.1.0", features = ["stm32f446"] }
+commkit-link-can = { path = "../../commkit-link-can", version = "0.1.0" }
+commkit-tp-iso-15765-2 = { path = "../../commkit-tp-iso-15765-2", version = "0.1.0" }
 commkit-link-uart = { path = "../../commkit-link-uart", version = "0.1.0" }
 commkit-tp-cobs = { path = "../../commkit-tp-cobs", version = "0.1.0" }
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
@@ -23,10 +26,6 @@ nb = "1.1"
 panic-halt = "1.0"
 vgbl = { path = "../../vgbl", version = "0.1.0" }
 vgbl-diag-abstractions = { path = "../../vgbl-diag-abstractions", version = "0.1.0" }
-
-[dev-dependencies]
-embedded-hal-nb = "1.0"
-vgbl-diag-abstractions = { path = "../../vgbl-diag-abstractions", version = "0.1.0", features = ["uds"] }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
 stm32f4xx-hal = { version = "0.23", features = ["stm32f446"] }

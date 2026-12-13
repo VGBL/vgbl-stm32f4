@@ -38,7 +38,7 @@ impl<W: Watchdog> Launch for Stm32f4<W> {
     }
 
     unsafe fn launch(&mut self, target: LaunchTarget) -> ! {
-        // Firmware uses polling only. UART is shut down by the caller, and no SysTick or NVIC IRQ is enabled.
+        // The caller has shut down the diagnostic channel.
         unsafe { (*SCB::PTR).vtor.write(target.vector_table) };
         cortex_m::asm::dsb();
         cortex_m::asm::isb();

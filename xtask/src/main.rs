@@ -1,7 +1,7 @@
 /*
     Builds the bootloader partition
 
-        cargo xtask build [--static] [--release]
+        cargo xtask build [--static] [--can] [--release]
 
     Copyup (default): copyup (padded to its reservation), then a CopyupHeader, then the RAM-linked bootloader segment.
     Static: the bootloader links at the start of flash, so its loadable bytes are the whole partition.
@@ -15,7 +15,7 @@ use std::process::{Command, ExitCode};
 use bootutil::elf::{Elf, load};
 use vgbl::segment::CopyupHeader;
 
-const USAGE: &str = "usage: cargo xtask build [--static] [--release] | image --application <segment.bin> [--static] [--release]";
+const USAGE: &str = "usage: cargo xtask build [--static] [--can] [--release] | image --application <segment.bin> [--static] [--can] [--release]";
 
 const TARGET: &str = "thumbv7em-none-eabihf";
 
@@ -51,6 +51,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err(USAGE.into());
     }
 
+    let mut can = false;
     let mut static_ = false;
     let mut release = false;
     let mut application = None;
@@ -60,6 +61,7 @@ fn run(args: &[String]) -> Result<(), String> {
             "--application" => {
                 application = Some(flags.next().ok_or("--application needs a segment path")?)
             }
+            "--can" => can = true,
             "--static" => static_ = true,
             "--release" => release = true,
             _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
@@ -81,22 +83,31 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("--application requires the image command".into());
     }
 
-    let (partition, name) = if static_ {
-        cargo_build(root, BOOTLOADER, &["--features", "static"], release)?;
-        let bootloader = load(&out_dir.join(BOOTLOADER), BOOT_SIZE)?;
+    let mut features = Vec::new();
+    let mut suffix = String::new();
+    if can {
+        features.extend(["--features", "can"]);
+        suffix.push_str("-can");
+    }
+    if static_ {
+        features.extend(["--features", "static"]);
+        suffix.push_str("-static");
+    } else {
+        cargo_build(root, COPYUP, &[], release)?;
+    }
+    cargo_build(root, BOOTLOADER, &features, release)?;
+    let bootloader = load(&out_dir.join(BOOTLOADER), BOOT_SIZE)?;
+    let partition = if static_ {
         if bootloader.base != FLASH_BASE {
             return Err(format!(
                 "bootloader links at {:#010x}, expected {FLASH_BASE:#010x}",
                 bootloader.base
             ));
         }
-        (bootloader.bytes, "partition-static.bin")
+        bootloader.bytes
     } else {
-        cargo_build(root, COPYUP, &[], release)?;
-        cargo_build(root, BOOTLOADER, &[], release)?;
         let copyup = load(&out_dir.join(COPYUP), COPYUP_SIZE)?;
-        let bootloader = load(&out_dir.join(BOOTLOADER), BOOT_SIZE)?;
-        (assemble_copyup(copyup, bootloader)?, "partition.bin")
+        assemble_copyup(copyup, bootloader)?
     };
 
     if partition.len() > BOOT_SIZE {
@@ -106,7 +117,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let path = out_dir.join(name);
+    let path = out_dir.join(format!("partition{suffix}.bin"));
     fs::write(&path, &partition).map_err(|e| format!("writing {}: {e}", path.display()))?;
     println!(
         "{}: {} of {BOOT_SIZE} bytes",
@@ -120,11 +131,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(application) = application {
         let bytes = fs::read(application).map_err(|e| format!("reading application: {e}"))?;
         let image = assemble_image(partition, &bytes)?;
-        let image_path = out_dir.join(if static_ {
-            "image-static.bin"
-        } else {
-            "image.bin"
-        });
+        let image_path = out_dir.join(format!("image{suffix}.bin"));
         fs::write(&image_path, &image).map_err(|e| e.to_string())?;
         println!(
             "{}: {} bytes; flash at {FLASH_BASE:#010x}",
