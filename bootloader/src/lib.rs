@@ -1,10 +1,12 @@
 #![no_std]
-#[cfg(target_arch = "arm")]
-pub mod boot_request;
+pub mod board;
 pub mod channel;
-#[cfg(target_arch = "arm")]
-pub mod clock;
-#[cfg(target_arch = "arm")]
-pub mod serial;
+pub mod diagnostic_platform;
+pub mod hal;
+pub mod user_policy;
+
 #[cfg(test)]
 extern crate std;
+#[cfg(test)]
+#[path = "../test/mod.rs"]
+mod tests;

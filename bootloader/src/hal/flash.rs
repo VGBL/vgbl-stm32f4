@@ -6,10 +6,13 @@
     to completion before returning.
 */
 
+use commkit::checksum::crc32;
 use stm32f4xx_hal::pac::FLASH;
 use vgbl::hal::{EraseError, ExecutionContext, Flash, FlashError, Hal, Region, WriteError};
 
 use super::Stm32f4;
+use super::memory::{FLASH_MAX_WRITE, FLASH_REGIONS as REGIONS, FLASH_WRITE_ALIGN};
+use crate::board::{BOOT_RANGE, BootFlash};
 
 const UNLOCK_KEY1: u32 = 0x4567_0123;
 const UNLOCK_KEY2: u32 = 0xCDEF_89AB;
@@ -17,18 +20,11 @@ const UNLOCK_KEY2: u32 = 0xCDEF_89AB;
 /// EOP, OPERR, WRPERR, PGAERR, PGPERR, PGSERR, RDERR. All cleared by writing 1
 const SR_FLAGS: u32 = 0x1F3;
 
-/// STM32F446RE: 4x16K, 1x64K, 3x128K. Sector indices match the hardware sector numbers
-const REGIONS: [Region; 3] = [
-    Region { address: 0x0800_0000, sector_size: 16 * 1024, count: 4 },
-    Region { address: 0x0801_0000, sector_size: 64 * 1024, count: 1 },
-    Region { address: 0x0802_0000, sector_size: 128 * 1024, count: 3 },
-];
-
 /// Flash reads as this once erased
 const ERASED_WORD: u32 = 0xFFFF_FFFF;
 
 /// Words buffered by start_write
-const WRITE_WORDS: usize = 256;
+const WRITE_WORDS: usize = FLASH_MAX_WRITE / 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operation {
@@ -42,6 +38,7 @@ enum Operation {
 
 pub struct Stm32f4Flash {
     flash: FLASH,
+    boot: BootFlash,
     context: ExecutionContext,
     operation: Operation,
     buffer: [u32; WRITE_WORDS],
@@ -49,11 +46,21 @@ pub struct Stm32f4Flash {
 
 impl Stm32f4Flash {
     pub fn new(flash: FLASH) -> Self {
-        Self { flash, context: <Stm32f4>::get_execution_context(), operation: Operation::Idle, buffer: [0; WRITE_WORDS] }
+        Self {
+            flash,
+            boot: BootFlash::default(),
+            context: <Stm32f4>::get_execution_context(),
+            operation: Operation::Idle,
+            buffer: [0; WRITE_WORDS],
+        }
     }
 
-    fn busy(&self) -> bool {
-        self.operation != Operation::Idle || self.flash.sr().read().bsy().bit_is_set()
+    fn boot_checksum() -> u32 {
+        // SAFETY: called only with the bank idle, before mutation or after cache invalidation.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(BOOT_RANGE.start as *const u8, BOOT_RANGE.len())
+        };
+        crc32(bytes)
     }
 
     /// Lets a just-started operation proceed. From flash, runs it to completion so start_* only returns once
@@ -111,6 +118,7 @@ impl Stm32f4Flash {
         self.flash.sr().write(|w| unsafe { w.bits(SR_FLAGS) });
         self.flash.cr().modify(|_, w| w.ser().clear_bit().pg().clear_bit().lock().set_bit());
         self.reset_caches();
+        self.boot.finish(Self::boot_checksum);
         self.operation = Operation::Idle;
         result.map_err(nb::Error::Other)
     }
@@ -161,20 +169,37 @@ impl Stm32f4Flash {
 
 impl Flash for Stm32f4Flash {
     const MAX_WRITE: usize = WRITE_WORDS * 4;
-    const WRITE_ALIGN: usize = 4;
+    const WRITE_ALIGN: usize = FLASH_WRITE_ALIGN;
+
+    fn is_busy(&self) -> bool {
+        self.operation != Operation::Idle || self.flash.sr().read().bsy().bit_is_set()
+    }
+
+    fn boot_at_risk(&self) -> bool {
+        self.boot.at_risk()
+    }
 
     fn get_regions(&self) -> &[Region] {
         &REGIONS
     }
 
+    fn read(&self, address: usize, size: usize) -> Option<&[u8]> {
+        if self.is_busy() || address < REGIONS[0].address || address.checked_add(size)? > REGIONS.last()?.end() {
+            return None;
+        }
+        // SAFETY: the idle bank is contiguous and mutation requires exclusive access.
+        Some(unsafe { core::slice::from_raw_parts(address as *const u8, size) })
+    }
+
     fn start_erase_sector(&mut self, sector: usize) -> Result<(), EraseError> {
-        if self.busy() {
+        if self.is_busy() {
             return Err(EraseError::Busy);
         }
-        if self.sector(sector).is_none() {
-            return Err(EraseError::OutOfRange);
+        let target = self.sector(sector).ok_or(EraseError::OutOfRange)?;
+        if self.context == ExecutionContext::Flash && target.address < BOOT_RANGE.end {
+            return Err(EraseError::Protected);
         }
-
+        self.boot.begin(target.address..target.end(), Self::boot_checksum);
         self.unlock();
         self.flash.cr().modify(|_, w| {
             w.pg().clear_bit();
@@ -191,7 +216,7 @@ impl Flash for Stm32f4Flash {
     }
 
     fn start_write(&mut self, address: usize, data: &[u8]) -> Result<(), WriteError> {
-        if self.busy() {
+        if self.is_busy() {
             return Err(WriteError::Busy);
         }
         if data.len() > Self::MAX_WRITE {
@@ -207,6 +232,9 @@ impl Flash for Stm32f4Flash {
         if data.is_empty() {
             return Ok(());
         }
+        if self.context == ExecutionContext::Flash && address < BOOT_RANGE.end {
+            return Err(WriteError::Protected);
+        }
         // The hardware programs over non-erased words without complaint, leaving the AND of old and new
         // Safety: the range is word-aligned, inside flash, and flash is idle so it's readable
         if (address..end).step_by(4).any(|word| unsafe { (word as *const u32).read_volatile() } != ERASED_WORD) {
@@ -219,6 +247,7 @@ impl Flash for Stm32f4Flash {
             *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         }
 
+        self.boot.begin(address..end, Self::boot_checksum);
         self.unlock();
         self.flash.cr().modify(|_, w| {
             w.ser().clear_bit();

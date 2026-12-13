@@ -1,14 +1,18 @@
-use super::*;
-use commkit::{Bytes, Duration};
-use embedded_hal_nb::serial::{ErrorKind, ErrorType};
+use crate::channel::UartChannel;
+use commkit::{Bytes, Duration, Instant, MessageChannel, TransportChannelError};
+use commkit_hal_stm32f4xx::{Shutdown, UartLink, UartStream};
+use commkit_tp_cobs::{CobsConfig, CobsError};
+use embedded_hal_nb::serial::{ErrorKind, ErrorType, Read, Write};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, vec::Vec};
 use vgbl::boot::{BootCandidate, LaunchTarget};
-use vgbl::diagnostics::{DiagnosticSession, REQUEST_CAPACITY, RESPONSE_CAPACITY};
+use vgbl::diagnostics::{
+    DiagnosticChannel, DiagnosticSession, REQUEST_CAPACITY, RESPONSE_CAPACITY,
+};
 use vgbl::hal::{Clock, ExecutionContext, Hal, Launch, NoWatchdog};
 use vgbl::policy::{BootPolicy, DiagnosticsStartup};
 use vgbl::segment::{ChecksumAlgorithm, ChecksumEntry, Entry, HeaderWriter};
 use vgbl::validation::ValidationTriggers;
-use vgbl::{BootReason, BootState, Bootloader, Hooks};
+use vgbl::{BootReason, BootState, Bootloader};
 
 #[derive(Default)]
 struct Wire {
@@ -55,7 +59,7 @@ impl Write<u8> for Serial {
         }
     }
 }
-impl SerialPort for Serial {
+impl Shutdown for Serial {
     fn shutdown(&mut self) {
         self.0.borrow_mut().shutdown = true;
     }
@@ -66,14 +70,15 @@ fn at(t: u64) -> Instant {
 fn inject(wire: &Rc<RefCell<Wire>>, data: &[u8]) {
     wire.borrow_mut().rx.extend(data.iter().copied().map(Ok));
 }
-type Channel = UartChannel<Serial, Bytes<RESPONSE_CAPACITY>, Bytes<REQUEST_CAPACITY>, 16>;
+type Channel =
+    UartChannel<UartLink<Serial, 16>, Bytes<RESPONSE_CAPACITY>, Bytes<REQUEST_CAPACITY>, 16>;
 fn channel() -> (Channel, Rc<RefCell<Wire>>) {
     let wire = Rc::new(RefCell::new(Wire {
         allowance: 1024,
         ..Default::default()
     }));
     let channel = Channel::new(
-        Serial(wire.clone()),
+        UartLink::new(UartStream::new(Serial(wire.clone()))),
         Bytes::empty(),
         Bytes::empty(),
         Default::default(),
@@ -113,6 +118,9 @@ fn full_1024_byte_messages_round_trip() {
     assert!(channel.poll_transmit(at(2200)).unwrap().is_some());
 }
 struct TestHal {
+    image: Option<[u8; 521]>,
+    flash_busy: bool,
+    boot_flash: crate::board::BootFlash,
     now: u64,
     watchdog: NoWatchdog,
 }
@@ -141,6 +149,14 @@ impl Hal for TestHal {
 impl vgbl::hal::Flash for TestHal {
     const MAX_WRITE: usize = 0;
     const WRITE_ALIGN: usize = 1;
+    fn is_busy(&self) -> bool {
+        self.flash_busy
+    }
+
+    fn boot_at_risk(&self) -> bool {
+        self.boot_flash.at_risk()
+    }
+
     fn get_regions(&self) -> &[vgbl::hal::Region] {
         &[]
     }
@@ -155,6 +171,13 @@ impl vgbl::hal::Flash for TestHal {
     }
 }
 impl Launch for TestHal {
+    fn application(&self) -> Option<BootCandidate<'_>> {
+        Some(BootCandidate {
+            address: 0,
+            bytes: self.image.as_ref()?,
+        })
+    }
+
     fn can_launch(&self, _: LaunchTarget) -> bool {
         true
     }
@@ -162,19 +185,25 @@ impl Launch for TestHal {
         panic!("application handoff")
     }
 }
-struct TestHooks;
-impl Hooks<TestHal> for TestHooks {}
 const POLICY: BootPolicy<'static> = BootPolicy {
     diagnostics: DiagnosticsStartup::Window {
         minimum: core::time::Duration::from_millis(500),
     },
     target: "test",
 };
-fn new_boot() -> Bootloader<TestHal> {
+use vgbl::diagnostics::{BootEngine, DiagnosticBuffers};
+use vgbl_diag_abstractions::enforcement::{Enforced, MemoryMap};
+
+type Engine = Enforced<BootEngine<TestHal>, crate::user_policy::UserPolicy, MemoryMap<'static>>;
+
+fn new_boot() -> Bootloader<'static, TestHal, Engine> {
     Bootloader::new(TestHal {
+        image: None,
+        flash_busy: false,
+        boot_flash: Default::default(),
         now: 0,
         watchdog: NoWatchdog,
-    })
+    }, crate::user_policy::configure(BootEngine::default()), std::boxed::Box::leak(std::boxed::Box::new(DiagnosticBuffers::default())))
 }
 
 #[test]
@@ -183,20 +212,17 @@ fn programming_session_runs_through_real_cobs_and_vgbl_uds() {
     let mut boot = new_boot();
     // Feed a COBS code block across separate physical receive polls.
     inject(&wire, &[3, 0x10]);
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
+    boot.poll(&mut channel, &POLICY, false).unwrap();
     assert_eq!(boot.diagnostic_session(), DiagnosticSession::Default);
     inject(&wire, &[2, 0]);
     boot.hal().now = 500_000;
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
+    boot.poll(&mut channel, &POLICY, false).unwrap();
     assert_eq!(
         boot.state(),
         BootState::Diagnostics(BootReason::ProgrammingRequested)
     );
     for _ in 0..3 {
-        boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-            .unwrap();
+        boot.poll(&mut channel, &POLICY, false).unwrap();
     }
     assert_eq!(wire.borrow().tx, [3, 0x50, 2, 4, 0x32, 1, 0xf4, 0]);
     assert!(!channel.is_idle());
@@ -213,21 +239,20 @@ fn reset_latches_and_waits_for_uart_completion_without_dispatching_more_requests
     let mut boot = new_boot();
     inject(&wire, &[3, 0x11, 1, 0]);
     for _ in 0..4 {
-        boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-            .unwrap();
+        boot.poll(&mut channel, &POLICY, false).unwrap();
     }
+    assert!(!boot.reset_requested());
+    assert_eq!(wire.borrow().tx, [3, 0x51, 1, 0]);
+    assert!(!channel.tx_idle());
+    inject(&wire, &[3, 0x10, 2, 0]);
+    wire.borrow_mut().flushed = true;
+    boot.poll(&mut channel, &POLICY, false).unwrap();
+    assert!(channel.tx_idle());
     assert!(boot.reset_requested());
     assert_eq!(
         boot.state(),
         BootState::Diagnostics(BootReason::ResetRequested)
     );
-    assert_eq!(wire.borrow().tx, [3, 0x51, 1, 0]);
-    assert!(!channel.tx_idle());
-    inject(&wire, &[3, 0x10, 2, 0]);
-    wire.borrow_mut().flushed = true;
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
-    assert!(channel.tx_idle());
     assert_eq!(boot.diagnostic_session(), DiagnosticSession::Default);
 }
 
@@ -242,8 +267,7 @@ fn suppressed_reset_needs_no_response_and_invalid_reset_is_rejected() {
         let mut boot = new_boot();
         inject(&wire, wire_request);
         for _ in 0..4 {
-            boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-                .unwrap();
+            boot.poll(&mut channel, &POLICY, false).unwrap();
         }
         assert_eq!(boot.reset_requested(), reset);
         assert_eq!(wire.borrow().tx, expected);
@@ -258,14 +282,12 @@ fn coalesced_requests_wait_for_previous_response_and_suppression_keeps_next_requ
     // TesterPresent, followed by a suppressed programming-session request.
     inject(&wire, &[2, 0x3e, 1, 0, 3, 0x10, 0x82, 0]);
     for _ in 0..4 {
-        boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-            .unwrap();
+        boot.poll(&mut channel, &POLICY, false).unwrap();
     }
     assert_eq!(wire.borrow().tx, [2, 0x7e, 1, 0]);
     assert_eq!(boot.diagnostic_session(), DiagnosticSession::Default);
     wire.borrow_mut().flushed = true;
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
+    boot.poll(&mut channel, &POLICY, false).unwrap();
     assert_eq!(boot.diagnostic_session(), DiagnosticSession::Programming);
     assert_eq!(wire.borrow().tx, [2, 0x7e, 1, 0]); // Suppressed positive reply.
     assert!(channel.is_idle());
@@ -356,30 +378,18 @@ fn image() -> [u8; 521] {
 fn application_handoff_waits_for_physical_response_completion_and_shuts_down_uart() {
     let (mut channel, wire) = channel();
     let mut boot = new_boot();
-    let image = image();
+    boot.hal().image = Some(image());
     inject(&wire, &[2, 0x3e, 1, 0]);
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
+    boot.poll(&mut channel, &POLICY, false).unwrap();
     boot.hal().now = 500_000;
     for _ in 0..4 {
-        boot.poll(
-            &mut TestHooks,
-            &mut channel,
-            &POLICY,
-            Some(BootCandidate {
-                address: 0,
-                bytes: &image,
-            }),
-            false,
-        )
-        .unwrap();
+        boot.poll(&mut channel, &POLICY, false).unwrap();
     }
     assert_eq!(boot.state(), BootState::ReadyToLaunch);
     assert!(!wire.borrow().shutdown);
     wire.borrow_mut().flushed = true;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-            .unwrap();
+        boot.poll(&mut channel, &POLICY, false).unwrap();
     }));
     assert!(result.is_err()); // TestHal::launch is the non-returning handoff.
     assert!(wire.borrow().shutdown);
@@ -394,7 +404,7 @@ fn link_failure_is_reported_and_borrowed_buffers_remain_supported() {
     let mut tx = Bytes::<6>::empty();
     let mut rx = Bytes::<256>::empty();
     let mut channel = UartChannel::<_, _, _, 16>::new(
-        Serial(wire.clone()),
+        UartLink::new(UartStream::new(Serial(wire.clone()))),
         &mut tx,
         &mut rx,
         CobsConfig {
@@ -420,32 +430,20 @@ fn link_failure_is_reported_and_borrowed_buffers_remain_supported() {
 fn on_demand_boot_does_not_start_diagnostics_without_a_board_request() {
     let (mut channel, wire) = channel();
     let mut boot = new_boot();
-    let image = image();
+    boot.hal().image = Some(image());
     let policy = BootPolicy {
         diagnostics: DiagnosticsStartup::OnDemand,
         ..POLICY
     };
     inject(&wire, &[3, 0x10, 2, 0]);
-    boot.poll(
-        &mut TestHooks,
-        &mut channel,
-        &policy,
-        Some(BootCandidate {
-            address: 0,
-            bytes: &image,
-        }),
-        false,
-    )
-    .unwrap();
+    boot.poll(&mut channel, &policy, false).unwrap();
     assert_eq!(boot.state(), BootState::ReadyToLaunch);
     assert_eq!(boot.diagnostic_session(), DiagnosticSession::Default);
     assert_eq!(wire.borrow().rx.len(), 4);
 
     // The board can explicitly request diagnostics with the same policy.
     let mut resident = new_boot();
-    resident
-        .poll(&mut TestHooks, &mut channel, &policy, None, true)
-        .unwrap();
+    resident.poll(&mut channel, &policy, true).unwrap();
     assert_eq!(
         resident.diagnostic_session(),
         DiagnosticSession::Programming
@@ -456,35 +454,137 @@ fn on_demand_boot_does_not_start_diagnostics_without_a_board_request() {
 fn queued_request_after_suppressed_reply_prevents_application_handoff() {
     let (mut channel, wire) = channel();
     let mut boot = new_boot();
-    let image = image();
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
+    boot.hal().image = Some(image());
+    boot.poll(&mut channel, &POLICY, false).unwrap();
     boot.hal().now = 500_000;
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
-    boot.poll(
-        &mut TestHooks,
-        &mut channel,
-        &POLICY,
-        Some(BootCandidate {
-            address: 0,
-            bytes: &image,
-        }),
-        false,
-    )
-    .unwrap();
+    boot.poll(&mut channel, &POLICY, false).unwrap();
+    boot.poll(&mut channel, &POLICY, false).unwrap();
     assert_eq!(boot.state(), BootState::ReadyToLaunch);
     inject(&wire, &[3, 0x3e, 0x80, 0, 3, 0x10, 0x82, 0]);
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
+    boot.poll(&mut channel, &POLICY, false).unwrap();
     assert_eq!(boot.state(), BootState::ReadyToLaunch);
     assert!(!channel.is_idle());
     assert!(!wire.borrow().shutdown);
-    boot.poll(&mut TestHooks, &mut channel, &POLICY, None, false)
-        .unwrap();
+    boot.poll(&mut channel, &POLICY, false).unwrap();
     assert_eq!(
         boot.state(),
         BootState::Diagnostics(BootReason::ProgrammingRequested)
     );
     assert!(wire.borrow().tx.is_empty());
+}
+
+#[test]
+fn failed_or_timed_out_reset_reply_cancels_reset_and_allows_retry() {
+    for fail_write in [true, false] {
+        let (mut channel, wire) = channel();
+        let mut boot = new_boot();
+        wire.borrow_mut().fail_write = fail_write;
+        wire.borrow_mut().allowance = 0;
+        inject(&wire, &[3, 0x11, 1, 0]);
+        let mut failed = false;
+        for tick in [0, 1, 2, 1_000_000, 1_000_001] {
+            boot.hal().now = tick;
+            failed |= boot.poll(&mut channel, &POLICY, false).is_err();
+            assert!(!boot.reset_requested());
+        }
+        assert!(failed);
+        assert!(wire.borrow().tx.is_empty());
+        wire.borrow_mut().fail_write = false;
+        wire.borrow_mut().flushed = true;
+        wire.borrow_mut().allowance = 32;
+        inject(&wire, &[3, 0x11, 1, 0]);
+        for _ in 0..8 {
+            let _ = boot.poll(&mut channel, &POLICY, false);
+        }
+        assert!(boot.reset_requested());
+        assert!(wire.borrow().tx.ends_with(&[3, 0x51, 1, 0]));
+    }
+}
+
+#[test]
+fn reset_rechecks_boot_after_transmitting_the_reply() {
+    let (mut channel, wire) = channel();
+    let mut boot = new_boot();
+    inject(&wire, &[3, 0x11, 1, 0]);
+    boot.poll(&mut channel, &POLICY, false).unwrap();
+    boot.hal().boot_flash.begin(crate::board::BOOT_RANGE, || 1);
+    wire.borrow_mut().flushed = true;
+    for _ in 0..4 {
+        boot.poll(&mut channel, &POLICY, false).unwrap();
+        assert!(!boot.reset_requested());
+    }
+    assert!(channel.tx_idle());
+    assert_eq!(boot.state(), BootState::Diagnostics(BootReason::BootAtRisk));
+    boot.hal().boot_flash.finish(|| 2);
+    inject(&wire, &[3, 0x11, 0x81, 0]);
+    for _ in 0..4 {
+        boot.poll(&mut channel, &POLICY, false).unwrap();
+        assert!(!boot.reset_requested());
+    }
+    assert!(wire.borrow().tx.ends_with(&[4, 0x7f, 0x11, 0x22, 0]));
+
+    boot.hal()
+        .boot_flash
+        .begin(crate::board::BOOT_RANGE, || unreachable!());
+    boot.hal().boot_flash.finish(|| 1);
+    boot.poll(&mut channel, &POLICY, false).unwrap();
+    assert!(!boot.reset_requested());
+    inject(&wire, &[3, 0x11, 0x81, 0]);
+    boot.poll(&mut channel, &POLICY, false).unwrap();
+    assert!(boot.reset_requested());
+}
+
+#[test]
+fn reset_is_available_during_application_erase() {
+    let (mut channel, wire) = channel();
+    let mut boot = new_boot();
+    boot.hal().flash_busy = true;
+    boot.hal()
+        .boot_flash
+        .begin(0x0800_4000..0x0808_0000, || unreachable!());
+    wire.borrow_mut().flushed = true;
+    inject(&wire, &[3, 0x11, 1, 0]);
+    for _ in 0..6 {
+        boot.poll(&mut channel, &POLICY, false).unwrap();
+    }
+    assert_eq!(wire.borrow().tx, [3, 0x51, 1, 0]);
+    assert!(boot.reset_requested());
+}
+
+#[test]
+fn programming_invalidates_a_previously_selected_application() {
+    let (mut channel, _) = channel();
+    let mut boot = new_boot();
+    boot.hal().image = Some(image());
+    let policy = BootPolicy {
+        diagnostics: DiagnosticsStartup::OnDemand,
+        ..POLICY
+    };
+    boot.poll(&mut channel, &policy, false).unwrap();
+    assert_eq!(boot.state(), BootState::ReadyToLaunch);
+    boot.hal().flash_busy = true;
+    boot.poll(&mut channel, &policy, false).unwrap();
+    assert_eq!(boot.state(), BootState::SelectApplication);
+    boot.hal().image.as_mut().unwrap()[520] ^= 1;
+    boot.hal().flash_busy = false;
+    boot.poll(&mut channel, &policy, false).unwrap();
+    assert_eq!(
+        boot.state(),
+        BootState::Diagnostics(BootReason::NoBootableApplication)
+    );
+}
+
+#[test]
+fn oversized_request_does_not_block_the_next_frame() {
+    let (mut channel, wire) = channel();
+    inject(&wire, &[4, 1, 2, 3, 0, 3, 4, 5, 0]);
+    channel.poll(at(0));
+    let mut bytes = [0; 2];
+    assert_eq!(
+        channel.poll_receive(&mut bytes),
+        Err(TransportChannelError::MessageTooLong)
+    );
+    channel.poll(at(1));
+    assert_eq!(channel.poll_receive(&mut bytes).unwrap().unwrap().len, 2);
+    assert_eq!(bytes, [4, 5]);
 }

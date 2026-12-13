@@ -16,6 +16,7 @@ use core::ptr::addr_of;
 use cortex_m::peripheral::SCB;
 use vgbl::segment::CopyupHeader;
 
+const BOOT_END: usize = 0x0800_4000;
 const SRAM: Range<u32> = 0x2000_0000..0x2002_0000;
 const STACK_RESERVE: u32 = 1024;
 const VECTOR_TABLE_ALIGN: u32 = 512;
@@ -54,6 +55,10 @@ unsafe extern "C" fn reset() -> ! {
 }
 
 fn validate(header: &CopyupHeader) -> Option<u32> {
+    let source = addr_of!(_segment_header) as usize + CopyupHeader::SIZE;
+    if source.checked_add(header.size as usize)? > BOOT_END {
+        return None;
+    }
     let end = header.load_addr.checked_add(header.size)?;
     let vector_table = header.load_addr.checked_add(header.vector_table_offset)?;
 

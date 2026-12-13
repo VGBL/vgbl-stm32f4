@@ -12,12 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use object::elf::PT_LOAD;
-use object::read::elf::{ElfFile32, ProgramHeader};
-use object::{Object, ObjectSection};
-use vgbl::boot::BootCandidate;
+use bootutil::elf::{Elf, load};
 use vgbl::segment::CopyupHeader;
-use vgbl::validation::ImageValidator;
 
 const USAGE: &str = "usage: cargo xtask build [--static] [--release] | image --application <segment.bin> [--static] [--release]";
 
@@ -33,17 +29,10 @@ const FLASH_BASE: u32 = 0x0800_0000;
 const COPYUP_SIZE: usize = 1024;
 
 /// The bootloader partition is sector 0
-const PARTITION_SIZE: usize = 16 * 1024;
+const PARTITION_SIZE: usize = (bootutil::SLOT - FLASH_BASE) as usize;
 
 /// Fill for gaps, matching erased flash
 const ERASED: u8 = 0xFF;
-
-/// The loadable contents of a linked ELF, laid out by load address
-struct Elf {
-    base: u32,
-    bytes: Vec<u8>,
-    vector_table: u32,
-}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -94,7 +83,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let (partition, name) = if static_ {
         cargo_build(root, BOOTLOADER, &["--features", "static"], release)?;
-        let bootloader = load(&out_dir.join(BOOTLOADER))?;
+        let bootloader = load(&out_dir.join(BOOTLOADER), PARTITION_SIZE)?;
         if bootloader.base != FLASH_BASE {
             return Err(format!(
                 "bootloader links at {:#010x}, expected {FLASH_BASE:#010x}",
@@ -105,8 +94,8 @@ fn run(args: &[String]) -> Result<(), String> {
     } else {
         cargo_build(root, COPYUP, &[], release)?;
         cargo_build(root, BOOTLOADER, &[], release)?;
-        let copyup = load(&out_dir.join(COPYUP))?;
-        let bootloader = load(&out_dir.join(BOOTLOADER))?;
+        let copyup = load(&out_dir.join(COPYUP), COPYUP_SIZE)?;
+        let bootloader = load(&out_dir.join(BOOTLOADER), PARTITION_SIZE)?;
         (assemble_copyup(copyup, bootloader)?, "partition.bin")
     };
 
@@ -166,59 +155,6 @@ fn cargo_build(root: &Path, package: &str, extra: &[&str], release: bool) -> Res
     Ok(())
 }
 
-fn load(path: &Path) -> Result<Elf, String> {
-    let data = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let elf = ElfFile32::<object::Endianness>::parse(&*data)
-        .map_err(|e| format!("parsing {}: {e}", path.display()))?;
-    let endian = elf.endian();
-    let vector_table = elf
-        .section_by_name(".vector_table")
-        .ok_or(format!("{}: no .vector_table section", path.display()))?
-        .address() as u32;
-
-    // Program headers with file contents are what ends up in flash, at their physical (load) address
-    let mut loads = Vec::new();
-    for header in elf.elf_program_headers() {
-        if header.p_type(endian) != PT_LOAD || header.p_filesz(endian) == 0 {
-            continue;
-        }
-        let bytes = header
-            .data(endian, &*data)
-            .map_err(|_| format!("{}: bad program header", path.display()))?;
-        // LLD may map ELF/program headers below a non-page-aligned image base.
-        // Those file headers are not firmware and must not overwrite the boot slot.
-        if header.p_offset(endian) == 0
-            && bytes.starts_with(b"\x7fELF")
-            && header.p_paddr(endian) + bytes.len() as u32 <= vector_table
-        {
-            continue;
-        }
-        loads.push((header.p_paddr(endian), bytes));
-    }
-
-    let base = loads
-        .iter()
-        .map(|(addr, _)| *addr)
-        .min()
-        .ok_or(format!("{}: nothing to load", path.display()))?;
-    let end = loads
-        .iter()
-        .map(|(addr, bytes)| addr + bytes.len() as u32)
-        .max()
-        .unwrap();
-    let mut contents = vec![ERASED; (end - base) as usize];
-    for (addr, bytes) in loads {
-        let offset = (addr - base) as usize;
-        contents[offset..offset + bytes.len()].copy_from_slice(bytes);
-    }
-
-    Ok(Elf {
-        base,
-        bytes: contents,
-        vector_table,
-    })
-}
-
 fn assemble_copyup(copyup: Elf, bootloader: Elf) -> Result<Vec<u8>, String> {
     if copyup.base != FLASH_BASE {
         return Err(format!(
@@ -256,37 +192,7 @@ fn assemble_copyup(copyup: Elf, bootloader: Elf) -> Result<Vec<u8>, String> {
 }
 
 fn assemble_image(mut partition: Vec<u8>, application: &[u8]) -> Result<Vec<u8>, String> {
-    const SLOT: u32 = FLASH_BASE + PARTITION_SIZE as u32;
-    if partition.len() > PARTITION_SIZE || application.len() > 512 * 1024 - PARTITION_SIZE {
-        return Err("image exceeds its flash partition".into());
-    }
-    let target = ImageValidator::validate(
-        &BootCandidate {
-            address: SLOT,
-            bytes: application,
-        },
-        "stm32f446re",
-    )
-    .map_err(|e| format!("invalid application segment: {e:?}"))?;
-    if !target.vector_table.is_multiple_of(512)
-        || target.entry & 1 == 0
-        || !(target.vector_table..target.end).contains(&(target.entry & !1))
-    {
-        return Err("invalid application vectors or entry point".into());
-    }
-    let offset = (target.vector_table - SLOT) as usize;
-    let vectors = application
-        .get(offset..offset + 8)
-        .ok_or("missing application vectors")?;
-    let stack = u32::from_le_bytes(vectors[..4].try_into().unwrap());
-    let reset = u32::from_le_bytes(vectors[4..].try_into().unwrap());
-    if stack <= 0x20000000
-        || stack > 0x20020000
-        || !stack.is_multiple_of(8)
-        || reset != target.entry
-    {
-        return Err("invalid application stack or reset vector".into());
-    }
+    bootutil::validate(application)?;
     partition.resize(PARTITION_SIZE, ERASED);
     partition.extend_from_slice(application);
     Ok(partition)

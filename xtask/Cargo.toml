@@ -7,5 +7,5 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-object = { version = "0.37", default-features = false, features = ["read_core", "elf", "std"] }
+bootutil = { path = "../../bootutil", version = "0.1.0" }
 vgbl = { path = "../../vgbl", version = "0.1.0" }
