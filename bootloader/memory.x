@@ -1,6 +1,6 @@
-/* STM32F446RE: the bootloader owns sector 0 (16K). The application starts at sector 1 (0x08004000) */
+/* Static boot occupies sectors 0 and 1. */
 MEMORY
 {
-  FLASH : ORIGIN = 0x08000000, LENGTH = 16K
+  FLASH : ORIGIN = 0x08000000, LENGTH = 32K
   RAM   : ORIGIN = 0x20000000, LENGTH = 128K
 }

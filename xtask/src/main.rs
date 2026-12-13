@@ -28,8 +28,8 @@ const FLASH_BASE: u32 = 0x0800_0000;
 /// Flash reserved for copyup. Must match copyup/copyup.x
 const COPYUP_SIZE: usize = 1024;
 
-/// The bootloader partition is sector 0
-const PARTITION_SIZE: usize = (bootutil::SLOT - FLASH_BASE) as usize;
+const BOOT_SIZE: usize = 32 * 1024;
+const ASW_OFFSET: usize = (bootutil::SLOT - FLASH_BASE) as usize;
 
 /// Fill for gaps, matching erased flash
 const ERASED: u8 = 0xFF;
@@ -83,7 +83,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let (partition, name) = if static_ {
         cargo_build(root, BOOTLOADER, &["--features", "static"], release)?;
-        let bootloader = load(&out_dir.join(BOOTLOADER), PARTITION_SIZE)?;
+        let bootloader = load(&out_dir.join(BOOTLOADER), BOOT_SIZE)?;
         if bootloader.base != FLASH_BASE {
             return Err(format!(
                 "bootloader links at {:#010x}, expected {FLASH_BASE:#010x}",
@@ -95,13 +95,13 @@ fn run(args: &[String]) -> Result<(), String> {
         cargo_build(root, COPYUP, &[], release)?;
         cargo_build(root, BOOTLOADER, &[], release)?;
         let copyup = load(&out_dir.join(COPYUP), COPYUP_SIZE)?;
-        let bootloader = load(&out_dir.join(BOOTLOADER), PARTITION_SIZE)?;
+        let bootloader = load(&out_dir.join(BOOTLOADER), BOOT_SIZE)?;
         (assemble_copyup(copyup, bootloader)?, "partition.bin")
     };
 
-    if partition.len() > PARTITION_SIZE {
+    if partition.len() > BOOT_SIZE {
         return Err(format!(
-            "partition is {} bytes, limit is {PARTITION_SIZE}",
+            "partition is {} bytes, limit is {BOOT_SIZE}",
             partition.len()
         ));
     }
@@ -109,7 +109,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let path = out_dir.join(name);
     fs::write(&path, &partition).map_err(|e| format!("writing {}: {e}", path.display()))?;
     println!(
-        "{}: {} of {PARTITION_SIZE} bytes",
+        "{}: {} of {BOOT_SIZE} bytes",
         path.display(),
         partition.len()
     );
@@ -193,7 +193,7 @@ fn assemble_copyup(copyup: Elf, bootloader: Elf) -> Result<Vec<u8>, String> {
 
 fn assemble_image(mut partition: Vec<u8>, application: &[u8]) -> Result<Vec<u8>, String> {
     bootutil::validate(application)?;
-    partition.resize(PARTITION_SIZE, ERASED);
+    partition.resize(ASW_OFFSET, ERASED);
     partition.extend_from_slice(application);
     Ok(partition)
 }

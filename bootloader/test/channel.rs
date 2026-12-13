@@ -541,7 +541,7 @@ fn reset_is_available_during_application_erase() {
     boot.hal().flash_busy = true;
     boot.hal()
         .boot_flash
-        .begin(0x0800_4000..0x0808_0000, || unreachable!());
+        .begin(0x0802_0000..0x0808_0000, || unreachable!());
     wire.borrow_mut().flushed = true;
     inject(&wire, &[3, 0x11, 1, 0]);
     for _ in 0..6 {
@@ -587,4 +587,24 @@ fn oversized_request_does_not_block_the_next_frame() {
     channel.poll(at(1));
     assert_eq!(channel.poll_receive(&mut bytes).unwrap().unwrap().len, 2);
     assert_eq!(bytes, [4, 5]);
+}
+
+#[test]
+fn uptime_is_big_endian_milliseconds_in_both_sessions() {
+    let (mut channel, wire) = channel();
+    wire.borrow_mut().flushed = true;
+    let mut boot = new_boot();
+    for ms in [1234u64, 2345] {
+        boot.hal().now = ms * 1000 + 999;
+        inject(&wire, &[4, 0x22, 0x69, 0x6a, 0]);
+        for _ in 0..8 {
+            boot.poll(&mut channel, &POLICY, true).unwrap();
+        }
+        let [hi, lo] = (ms as u16).to_be_bytes();
+        assert_eq!(wire.borrow().tx, [4, 0x62, 0x69, 0x6a, 1, 3, hi, lo, 0]);
+        wire.borrow_mut().tx.clear();
+        inject(&wire, &[3, 0x10, 0x82, 0]);
+        boot.poll(&mut channel, &POLICY, true).unwrap();
+        assert_eq!(boot.diagnostic_session(), DiagnosticSession::Programming);
+    }
 }

@@ -68,7 +68,7 @@ fn configured_engine_enforces_chip_and_user_policy_through_uds() {
     impl TransferContext for Engine {}
     let mut e = configure(
         Engine,
-        ExamplePolicy::application_only(range(0x0800_4000, FLASH_END - 0x0800_4000)),
+        ExamplePolicy::application_only(range(0x0802_0000, FLASH_END - 0x0802_0000)),
     );
     let mut g = 0;
     let mut s = Session { unlocked: true };
@@ -92,7 +92,7 @@ fn configured_engine_enforces_chip_and_user_policy_through_uds() {
         &b"\x35\x00\x14\x20\x00\x00\x00\x04"[..], // Upload from SRAM.
         &b"\x34\x00\x14\x08\x00\x00\x00\x04"[..], // Policy-protected boot.
         &b"\x23\x14\x40\x02\x38\x28\x04"[..],     // Reserved RCC gap.
-        &b"\x3d\x14\x08\x00\x40\x00\x04\x01\x02\x03\x04"[..], // Raw flash write.
+        &b"\x3d\x14\x08\x02\x00\x00\x04\x01\x02\x03\x04"[..], // Raw flash write.
     ] {
         uds.request(&mut e, &mut g, &mut s, request, false, 0)
             .unwrap();
@@ -105,7 +105,7 @@ fn configured_engine_enforces_chip_and_user_policy_through_uds() {
         &mut e,
         &mut g,
         &mut s,
-        b"\x34\x00\x14\x08\x00\x40\x00\x04",
+        b"\x34\x00\x14\x08\x02\x00\x00\x04",
         false,
         0,
     )
@@ -123,7 +123,7 @@ fn configured_engine_enforces_chip_and_user_policy_through_uds() {
     s.unlocked = false;
     for request in [
         &b"\x34\x00\x14\x20\x00\x00\x00\x04"[..],
-        &b"\x3d\x14\x08\x00\x40\x00\x04\x01\x02\x03\x04"[..],
+        &b"\x3d\x14\x08\x02\x00\x00\x04\x01\x02\x03\x04"[..],
     ] {
         uds.request(&mut board, &mut g, &mut s, request, false, 2)
             .unwrap();

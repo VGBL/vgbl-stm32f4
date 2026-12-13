@@ -3,7 +3,8 @@ use crate::board::{BOOT_RANGE, BootFlash, FLASH_END};
 #[test]
 fn only_boot_sector_changes_require_verification() {
     let mut boot = BootFlash::default();
-    assert_eq!(BOOT_RANGE, 0x0800_0000..0x0800_4000);
+    assert_eq!(BOOT_RANGE, 0x0800_0000..0x0800_8000);
+    assert_eq!(crate::board::APPLICATION_START, 0x0802_0000);
     for range in [
         BOOT_RANGE.end..FLASH_END as usize,
         BOOT_RANGE.start..BOOT_RANGE.start,

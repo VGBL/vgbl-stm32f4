@@ -16,7 +16,7 @@ use core::ptr::addr_of;
 use cortex_m::peripheral::SCB;
 use vgbl::segment::CopyupHeader;
 
-const BOOT_END: usize = 0x0800_4000;
+const BOOT_END: usize = 0x0800_8000;
 const SRAM: Range<u32> = 0x2000_0000..0x2002_0000;
 const STACK_RESERVE: u32 = 1024;
 const VECTOR_TABLE_ALIGN: u32 = 512;

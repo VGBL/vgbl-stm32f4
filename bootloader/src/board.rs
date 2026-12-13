@@ -4,10 +4,10 @@ use core::time::Duration;
 use crate::hal::memory::{FLASH_END as CHIP_END, FLASH_REGIONS};
 use vgbl::policy::{BootPolicy, DiagnosticsStartup};
 
-// STM32F446RE sector 0 is reserved for VGBL. The rest of internal flash is one application slot.
+// Boot occupies sectors 0-1. The application starts at sector 5.
 const FIRST: vgbl::hal::Region = FLASH_REGIONS[0];
-pub const BOOT_RANGE: Range<usize> = FIRST.address..FIRST.address + FIRST.sector_size;
-pub const APPLICATION_START: u32 = BOOT_RANGE.end as u32;
+pub const BOOT_RANGE: Range<usize> = FIRST.address..FIRST.address + 2 * FIRST.sector_size;
+pub const APPLICATION_START: u32 = FLASH_REGIONS[2].address as u32;
 pub const FLASH_END: u32 = CHIP_END as u32;
 
 pub const POLICY: BootPolicy<'static> = BootPolicy {
@@ -17,7 +17,7 @@ pub const POLICY: BootPolicy<'static> = BootPolicy {
     target: "stm32f446re",
 };
 
-/// Keep the original sector checksum across erases, partial writes and retries.
+/// Keep the original boot checksum across erases, partial writes and retries.
 #[derive(Default)]
 pub struct BootFlash {
     original_crc: Option<u32>,
